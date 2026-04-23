@@ -1,6 +1,6 @@
 # Ascend NPU 支持与 MindSpeed 算子优化指引 (SCA-MLA)
 
-欢迎华为的工程师专家们，感谢您的支持！
+各位工程师专家们，感谢您的支持！
 
 本目录包含了我们结合 **SCA (Sparse Chunk Attention)** 和 **MLA (Multi-Head Latent Attention)** 的大语言模型核心 Attention 机制在华为昇腾 NPU 上的实现。
 
@@ -28,6 +28,5 @@
 *   `benchmark_latency_sca.py`**: 延迟测试脚本，可以单独打印出 `SCA Indexer`、`MLA` 以及 `FFN` 网络在单层中的耗时占比。
 *   `build_models.py`**: 用于在显存内快速动态构建 1B, 4B, 8B, 14B 等不同规模的模型以验证算子扩展性。
 
-
 ---
-再次感谢华为专家的宝贵时间与专业建议！
+再次感谢各位专家的宝贵时间与专业建议！
