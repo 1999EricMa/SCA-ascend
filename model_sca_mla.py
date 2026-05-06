@@ -536,6 +536,9 @@ class MLA(nn.Module):
         self.indexer = BlockIndexer(args)
         self.use_kv_offload = getattr(args, "use_kv_offload", False)
 
+        # Causal mask specifically required by Ascend NPU Fusion Attention sparse_mode=3
+        self.register_buffer("causal_mask_2048", torch.triu(torch.ones(2048, 2048, dtype=torch.bool), diagonal=1), persistent=False)
+
         if self.use_kv_offload:
             self.kv_cache = torch.zeros(args.max_batch_size, args.max_seq_len, self.kv_lora_rank, device='cpu', pin_memory=True)
             self.pe_cache = torch.zeros(args.max_batch_size, args.max_seq_len, self.qk_rope_head_dim, device='cpu', pin_memory=True)
@@ -592,22 +595,34 @@ class MLA(nn.Module):
             self.pe_cache[:bsz, start_pos:end_pos] = k_pe.squeeze(2)
         
         if is_prefill:    # MHA prefill
-            q = torch.cat([q_nope, q_pe], dim=-1)
+            q = torch.cat([q_nope, q_pe], dim=-1).contiguous()
             kv = self.wkv_b(kv)
             kv = kv.view(bsz, seqlen, self.n_local_heads, self.qk_nope_head_dim + self.v_head_dim)
             k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
-            k = torch.cat([k_nope, k_pe.expand(-1, -1, self.n_local_heads, -1)], dim=-1)
+            k = torch.cat([k_nope, k_pe.expand(-1, -1, self.n_local_heads, -1)], dim=-1).contiguous()
+            v = v.contiguous()
             try:
-                from flash_attn import flash_attn_func
-                # v in MLA is [bsz, seqlen, 12, 128], q and k are [..., 192]
-                v_padded = torch.nn.functional.pad(v, (0, q.shape[-1] - v.shape[-1]))
-                x = flash_attn_func(q, k, v_padded, causal=True, softmax_scale=self.softmax_scale)
-                x = x[..., :v.shape[-1]]  # Unpad v
-            except ImportError:
+                # [SCA Optimization] Ultra-fast Ascend NPU Fusion Attention without V-padding
+                from torch_npu import npu_fusion_attention
+                
+                # input_layout="BSND" perfectly matches current q, k, v layout.
+                # sparse_mode=3 uses compressed rightDownCausal mask which provides enormous speed up.
+                x = npu_fusion_attention(
+                    q, k, v,
+                    head_num=self.n_local_heads,
+                    input_layout="BSND",
+                    atten_mask=self.causal_mask_2048,
+                    scale=self.softmax_scale,
+                    sparse_mode=3
+                )[0]
+            except Exception as e:
+                print(f"NPU Fusion Attention failed: {e}")
+                # Fallback to PyTorch SDP
                 import torch.nn.functional as F
                 x = F.scaled_dot_product_attention(
-                    q.transpose(1,2), k.transpose(1,2), v.transpose(1,2), 
-                    is_causal=True, scale=self.softmax_scale).transpose(1,2)
+                    q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), 
+                    is_causal=True, scale=self.softmax_scale
+                ).transpose(1, 2)
         else:                   # MQA decode
             if self.dequant_wkv_b is None and self.wkv_b.scale is not None:
                 self.dequant_wkv_b = weight_dequant(self.wkv_b.weight, self.wkv_b.scale)

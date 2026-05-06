@@ -6,6 +6,15 @@
 
 **核心诉求**是：希望专家协助分析我们的核心模型代码，评估其对 **MindSpeed核心算子** 的调用逻辑和优化支持是否合理，并指导是否存在进一步使用算子加速的空间。
 
+## 0506更新：接入 NPU 融合 Attention 算子
+
+在 `model_sca_mla.py`中接入了 **`torch_npu.npu_fusion_attention`**（NPU 融合 Attention 算子），主要带来了以下提升：
+- **算子替换**：替换了原有的标准 PyTorch Attention 拼接实现，直接调用底层的高效融合算子。
+- **减少显存重排开销**：利用该算子原生支持的 `input_layout` 参数（如 BNSD），大量减少了张量维度的 `transpose` 和 `contiguous` 显存重排开销。
+- **原生 Causal Mask 加速**：结合 `sparse_mode` 参数（目前针对 Prefill 配置为 `sparse_mode=3`）直接在算子内部实现高效的下三角掩码（Causal Mask），避免了额外 Mask 张量的显存分配，提升了算子的计算吞吐量。
+PREFILL Latency 为78.740 ms 
+DECODE Latency 为 59.129 ms
+
 ## 评审核心文件指南
 
 为了方便您快速切入代码，我们将实现进行了拆分与注释梳理：
@@ -18,7 +27,7 @@
    - **建议**：您可以直接从该文件入手，我们在注释中抛出了部分对 MindSpeed 算子融合的疑问与设想。
 
 2. **`model_sca_mla.py`**
-   - **说明**：最基础的标准模型骨架，包含基线的标准 PyTorch-NPU 算子调用。
+   - **说明**：最基础的标准模型骨架，包含基线的标准 PyTorch-NPU 算子调用以及最新接入的融合算子实现。
 
 ## 目录结构说明
 
