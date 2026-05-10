@@ -8,6 +8,49 @@ from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
 
+class TPIdentity(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
+        if world_size > 1:
+            grad_input = grad_output.clone()
+            dist.all_reduce(grad_input)
+            return grad_input
+        return grad_output
+
+class TPAllReduce(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        y = x.clone()
+        dist.all_reduce(y)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return grad_output
+
+class TPAllGather(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
+        if world_size == 1: return x
+        output = [torch.empty_like(x) for _ in range(world_size)]
+        dist.all_gather(output, x)
+        return torch.cat(output, dim=-1)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        world_size = dist.get_world_size() if dist.is_initialized() else 1
+        if world_size == 1: return grad_output
+        rank = dist.get_rank() if dist.is_initialized() else 0
+        chunk_size = grad_output.size(-1) // world_size
+        # 使用 .clone() 避免视图绑定，使 2.5GB 的原始梯度张量能被立即垃圾回收
+        return grad_output[..., rank*chunk_size : (rank+1)*chunk_size].clone()
+
 try:
     from kernel import act_quant, fp8_gemm, fp8_index
     HAS_KERNEL = True
@@ -121,7 +164,7 @@ class ParallelEmbedding(nn.Module):
         y = F.embedding(x, self.weight)
         if world_size > 1:
             y[mask] = 0
-            dist.all_reduce(y)
+            y = TPAllReduce.apply(y)
         return y
 
 
@@ -236,6 +279,8 @@ class ColumnParallelLinear(Linear):
         Returns:
             torch.Tensor: Transformed tensor with column-parallel computation.
         """
+        if world_size > 1:
+            x = TPIdentity.apply(x)
         y = linear(x, self.weight, self.bias, self.scale_fmt, self.use_custom_kernel)
         return y
 
@@ -268,8 +313,7 @@ class RowParallelLinear(Linear):
         """
         y = linear(x, self.weight, None, self.scale_fmt, self.use_custom_kernel)
         if self.reduce_output and world_size > 1:
-            y = y.float()
-            dist.all_reduce(y)
+            y = TPAllReduce.apply(y.float())
         if self.bias is not None:
             y += self.bias
         return y.type_as(x)
@@ -452,7 +496,7 @@ class BlockIndexer(torch.nn.Module):
         kv_summary = torch.cat([kv_max, kv_min, kv_mean], dim=-1).to(kv_latent.dtype)
         start_block = start_pos // self.chunk_size
         end_block = start_block + num_blocks
-        self.block_summary_cache[:bsz, start_block:end_block] = kv_summary
+        self.block_summary_cache[:bsz, start_block:end_block] = kv_summary.detach()
 
     def forward(self, x, start_pos):
         bsz = x.size(0)
@@ -484,6 +528,40 @@ class BlockIndexer(torch.nn.Module):
             mask.scatter_(1, topk_idx, True)
 
         return mask
+
+    def compute_soft_bias(self, x, seqlen):
+        """
+        [SCA 训练核心策略 - Soft Gating]
+        在 Prefill(训练) 阶段计算可导的软路由偏置，将其注入到稠密注意力中。
+        """
+        bsz = x.size(0)
+        num_blocks = seqlen // self.chunk_size
+        if num_blocks == 0:
+            return None
+        
+        q_summary = self.wq_summary(x) # (B, S, D)
+        # 读取 detach 后的缓存，确保梯度只更新路由器的参数，不破坏底层 KV 表达
+        valid_summaries = self.block_summary_cache[:bsz, :num_blocks].to(q_summary.dtype) # (B, M, D)
+        
+        # 计算 Query 与各 Block 的打分
+        match_scores = torch.einsum("bnd,bmd->bnm", q_summary, valid_summaries)
+        
+        if self.use_value_gate:
+            v_gate = self.value_gate(valid_summaries).squeeze(-1) # (B, M)
+            v_gate = v_gate.unsqueeze(1) # (B, 1, M)
+            scores = match_scores * v_gate
+        else:
+            scores = match_scores
+            
+        # 归一化并缩小方差，防止 Router 的初始随机 bias 直接掩盖了正常的 Attention Logits
+        router_bias = scores / math.sqrt(q_summary.size(-1)) # (B, S, M)
+        
+        # 将 Block 级别的偏置 (B, S, M) 展开映射到 Token 级别 (B, S, M * chunk_size)
+        router_bias_token = torch.repeat_interleave(router_bias, self.chunk_size, dim=-1)
+        # 裁剪掉多余的 pad 长度，对齐当前 seqlen
+        router_bias_token = router_bias_token[:, :, :seqlen] # (B, S, S)
+        
+        return router_bias_token
 
 
 
@@ -526,6 +604,11 @@ class MLA(nn.Module):
         self.kv_norm = RMSNorm(self.kv_lora_rank)
         self.wkv_b = ColumnParallelLinear(self.kv_lora_rank, self.n_heads * (self.qk_nope_head_dim + self.v_head_dim))
         self.wo = RowParallelLinear(self.n_heads * self.v_head_dim, self.dim)
+
+        # [SCA 修正 1]：零初始化输出投影，使得随机初始化的新注意力模块在最初等效于恒等映射，避免破坏预训练残差流
+        with torch.no_grad():
+            self.wo.weight.zero_()
+
         self.softmax_scale = self.qk_head_dim ** -0.5
         self.scale_fmt = args.scale_fmt
         self.use_custom_kernel = args.use_custom_kernel
@@ -536,8 +619,8 @@ class MLA(nn.Module):
         self.indexer = BlockIndexer(args)
         self.use_kv_offload = getattr(args, "use_kv_offload", False)
 
-        # Causal mask specifically required by Ascend NPU Fusion Attention sparse_mode=3
-        self.register_buffer("causal_mask_2048", torch.triu(torch.ones(2048, 2048, dtype=torch.bool), diagonal=1), persistent=False)
+        # [SCA 修正 2]：动态适应 seq_len 的 Causal Mask，防止 npu_fusion_attention 崩溃
+        self.register_buffer("causal_mask", torch.triu(torch.ones(args.max_seq_len, args.max_seq_len, dtype=torch.bool), diagonal=1), persistent=False)
 
         if self.use_kv_offload:
             self.kv_cache = torch.zeros(args.max_batch_size, args.max_seq_len, self.kv_lora_rank, device='cpu', pin_memory=True)
@@ -576,23 +659,23 @@ class MLA(nn.Module):
             # simulated old code logic 
             kv_simulated = (kv_fp8.view(-1, block_size).float() * kv_scale.view(-1, 1)).to(kv.dtype).view_as(kv)
             if self.use_kv_offload:
-                self.kv_cache[:bsz, start_pos:end_pos].copy_(kv_simulated, non_blocking=True)
+                self.kv_cache[:bsz, start_pos:end_pos].copy_(kv_simulated.detach(), non_blocking=True)
             else:
-                self.kv_cache[:bsz, start_pos:end_pos] = kv_simulated
+                self.kv_cache[:bsz, start_pos:end_pos] = kv_simulated.detach()
         else:
             if self.use_kv_offload:
-                self.kv_cache[:bsz, start_pos:end_pos].copy_(kv, non_blocking=True)
+                self.kv_cache[:bsz, start_pos:end_pos].copy_(kv.detach(), non_blocking=True)
             else:
-                self.kv_cache[:bsz, start_pos:end_pos] = kv
+                self.kv_cache[:bsz, start_pos:end_pos] = kv.detach()
             
         # [SCA Injection] Update block summary for Prefill
         if is_prefill:
-            self.indexer.update_summary(bsz, start_pos, seqlen, kv)
+            self.indexer.update_summary(bsz, start_pos, seqlen, kv.detach())
             
         if self.use_kv_offload:
-            self.pe_cache[:bsz, start_pos:end_pos].copy_(k_pe.squeeze(2), non_blocking=True)
+            self.pe_cache[:bsz, start_pos:end_pos].copy_(k_pe.squeeze(2).detach(), non_blocking=True)
         else:
-            self.pe_cache[:bsz, start_pos:end_pos] = k_pe.squeeze(2)
+            self.pe_cache[:bsz, start_pos:end_pos] = k_pe.squeeze(2).detach()
         
         if is_prefill:    # MHA prefill
             q = torch.cat([q_nope, q_pe], dim=-1).contiguous()
@@ -601,28 +684,50 @@ class MLA(nn.Module):
             k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
             k = torch.cat([k_nope, k_pe.expand(-1, -1, self.n_local_heads, -1)], dim=-1).contiguous()
             v = v.contiguous()
-            try:
-                # [SCA Optimization] Ultra-fast Ascend NPU Fusion Attention without V-padding
-                from torch_npu import npu_fusion_attention
-                
-                # input_layout="BSND" perfectly matches current q, k, v layout.
-                # sparse_mode=3 uses compressed rightDownCausal mask which provides enormous speed up.
-                x = npu_fusion_attention(
-                    q, k, v,
-                    head_num=self.n_local_heads,
-                    input_layout="BSND",
-                    atten_mask=self.causal_mask_2048,
-                    scale=self.softmax_scale,
-                    sparse_mode=3
-                )[0]
-            except Exception as e:
-                print(f"NPU Fusion Attention failed: {e}")
-                # Fallback to PyTorch SDP
+            
+            # --- [SCA 路由器梯度注入] ---
+            router_bias = self.indexer.compute_soft_bias(x, seqlen)
+            
+            # 构建融合 Float 类型的 Attention Mask (B, 1, S, S)
+            attn_mask = torch.zeros((bsz, seqlen, seqlen), dtype=q.dtype, device=q.device)
+            if router_bias is not None:
+                attn_mask = attn_mask + router_bias
+            
+            # 融合原始的 Causal Mask，将上三角设为负无穷
+            causal_mask_bool = self.causal_mask[:seqlen, :seqlen]
+            attn_mask = attn_mask.masked_fill(causal_mask_bool, -float('inf'))
+            attn_mask = attn_mask.unsqueeze(1) # 扩展 Head 维度
+            # ---------------------------
+            
+            # [SCA Training Fix] 判断 Mask 是否需要求导
+            if attn_mask.requires_grad:
+                # NPU 融合算子不支持对 Mask 求导，训练路由器时必须使用原生 SDPA 回传梯度
                 import torch.nn.functional as F
                 x = F.scaled_dot_product_attention(
                     q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), 
-                    is_causal=True, scale=self.softmax_scale
+                    attn_mask=attn_mask, 
+                    scale=self.softmax_scale
                 ).transpose(1, 2)
+            else:
+                # 如果 Mask 不需要求导 (例如推理阶段或 Router 参数被冻结)，则安全使用极速融合算子
+                try:
+                    from torch_npu import npu_fusion_attention
+                    x = npu_fusion_attention(
+                        q, k, v,
+                        head_num=self.n_local_heads,
+                        input_layout="BSND",
+                        atten_mask=attn_mask,
+                        scale=self.softmax_scale,
+                        sparse_mode=0 
+                    )[0]
+                except Exception as e:
+                    print(f"NPU Fusion Attention failed: {e}")
+                    import torch.nn.functional as F
+                    x = F.scaled_dot_product_attention(
+                        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), 
+                        attn_mask=attn_mask,
+                        scale=self.softmax_scale
+                    ).transpose(1, 2)
         else:                   # MQA decode
             if self.dequant_wkv_b is None and self.wkv_b.scale is not None:
                 self.dequant_wkv_b = weight_dequant(self.wkv_b.weight, self.wkv_b.scale)
@@ -803,10 +908,9 @@ class Transformer(nn.Module):
             self.layers.append(Block(layer_id, args))
         self.norm = RMSNorm(args.dim)
         # lm_head in the checkpoint is stored in bf16, while the parameter here is stored in fp32 for easier computation of logits later.
-        self.head = ColumnParallelLinear(args.dim, args.vocab_size, dtype=torch.float32)
+        self.head = ColumnParallelLinear(args.dim, args.vocab_size)
         self.register_buffer("freqs_cis", precompute_freqs_cis(args), persistent=False)
 
-    @torch.inference_mode()
     def forward(self, tokens: torch.Tensor, start_pos: int = 0):
         """
         Forward pass for the Transformer model.
@@ -825,11 +929,14 @@ class Transformer(nn.Module):
         for layer in self.layers:
             h, residual = layer(h, residual, start_pos, freqs_cis, is_prefill)
         h, _ = self.norm(h, residual)
-        logits = self.head(h[:, -1].float())
+        
+        if self.training:
+            logits = self.head(h)  # 训练时需要返回整个序列的 logits 计算 Loss
+        else:
+            logits = self.head(h[:, -1].float()) # 推理 Decode 阶段只取最后一个 Token
+            
         if world_size > 1:
-            all_logits = [torch.empty_like(logits) for _ in range(world_size)]
-            dist.all_gather(all_logits, logits)
-            logits = torch.cat(all_logits, dim=-1)
+            logits = TPAllGather.apply(logits)
         return logits
 
 

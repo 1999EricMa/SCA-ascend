@@ -5,7 +5,16 @@
 本目录包含了我们结合 **SCA (Sparse Chunk Attention)** 和 **MLA (Multi-Head Latent Attention)** 的大语言模型核心 Attention 机制在华为昇腾 NPU 上的实现。
 
 **核心诉求**是：希望专家协助分析我们的核心模型代码，评估其对 **MindSpeed核心算子** 的调用逻辑和优化支持是否合理，并指导是否存在进一步使用算子加速的空间。
-
+```
+torchrun --nproc_per_node=16 train_sca_mla.py \
+    --phase 1 \
+    --config config.json \
+    --load_ckpt /mnt/turbo/mjx/model/qwen3/0.6B/model.safetensors \
+    --data_path /mnt/turbo/mjx/data/fineweb/sample/10BT \
+    --tokenizer_path /mnt/turbo/mjx/model/qwen3/0.6B \
+    --seq_len 4096 \
+    --batch_size 2
+```
 ## 0506更新：接入 NPU 融合 Attention 算子
 
 在 `model_sca_mla.py`中接入了 **`torch_npu.npu_fusion_attention`**（NPU 融合 Attention 算子），主要带来了以下提升：
