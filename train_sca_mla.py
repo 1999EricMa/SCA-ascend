@@ -99,7 +99,7 @@ def apply_phase_strategy(model: torch.nn.Module, phase: int):
         for name, param in model.named_parameters():
             # 如果参数名包含 'attn' (即 block.attn 也就是 MLA 和 BlockIndexer) 或 'head' (输出层)
             # 必须解冻 head 才能让 loss 的梯度回传
-            if "attn" in name or "head" in name:
+            if ".attn." in name or "head" in name:
                 param.requires_grad = True
             else:
                 param.requires_grad = False
@@ -124,7 +124,7 @@ def get_module_training_status(model: torch.nn.Module) -> str:
     for name, p in model.named_parameters():
         if "indexer" in name:
             groups["SCA_Indexer"].append(p)
-        elif "attn" in name:  
+        elif ".attn." in name:  
             groups["MLA"].append(p)
         elif "ffn" in name:
             groups["MLP"].append(p)
@@ -244,6 +244,20 @@ def main():
                 print(f"Loading generic PyTorch checkpoint from {args.load_ckpt}...")
             # 若是 Phase 1 之后保存的 .pt 权重，由于名称已对齐，直接使用 load_state_dict
             model.load_state_dict(torch.load(args.load_ckpt, map_location="cpu"), strict=False)
+
+    # [关键修复]：对新增的 MLA 和 SCA_Indexer 进行随机初始化，防止 torch.empty 导致梯度断裂
+    if is_master:
+        print(">>> Initializing new MLA and SCA_Indexer parameters...")
+    with torch.no_grad():
+        for name, module in model.named_modules():
+            # 仅匹配注意力层内部的结构
+            if ".attn." in name:
+                # 只初始化二维权重的 Linear 层，排除 1D 的 Norm 层
+                if hasattr(module, 'weight') and module.weight is not None and module.weight.dim() == 2:
+                    if "wo" not in name:  # 保持 wo 的零初始化以维持初始阶段的残差恒等
+                        torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+                if hasattr(module, 'bias') and module.bias is not None:
+                    torch.nn.init.zeros_(module.bias)
 
     # 3. 施加参数冻结策略
     apply_phase_strategy(model, args.phase)

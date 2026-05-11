@@ -159,11 +159,13 @@ def main():
         if is_update_step:
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
-            optimizer.zero_grad()
+            
             if is_master and step % 10 == 0:
                 base_model = model.module if world_size > 1 else model
                 module_status = get_module_training_status(base_model)
                 print(f"Step {step} | Loss: {loss.item():.4f} | [ {module_status} ]")
+                
+            optimizer.zero_grad()
             step += 1
 
 if __name__ == "__main__":
